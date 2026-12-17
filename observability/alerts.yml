@@ -1,0 +1,73 @@
+groups:
+  - name: pr-guard
+    rules:
+      - alert: PRGuardWebDown
+        expr: up{job="pr-guard-web"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: PR Guard web metrics target is down
+          description: Prometheus has not scraped the web process for 2 minutes.
+
+      - alert: PRGuardWorkerDown
+        expr: up{job="pr-guard-worker"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: PR Guard worker metrics target is down
+          description: Prometheus has not scraped the worker process for 2 minutes. Queued reviews may not be progressing.
+
+      - alert: PRGuardQueueBacklog
+        expr: prreviewer_queue_depth > 20
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: PR Guard review queue is backing up
+          description: Queue depth has stayed above 20 for 10 minutes.
+
+      - alert: PRGuardQueueCritical
+        expr: prreviewer_queue_depth > 80
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: PR Guard review queue is near capacity
+          description: Queue depth has stayed above 80 for 5 minutes; webhooks may start being rejected.
+
+      - alert: PRGuardReviewErrorRateHigh
+        expr: |
+          (
+            sum(rate(prreviewer_reviews_total{verdict="ERROR"}[15m]))
+            /
+            clamp_min(sum(rate(prreviewer_reviews_total[15m])), 0.001)
+          ) > 0.2
+          and sum(increase(prreviewer_reviews_total[15m])) >= 5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: PR Guard review error rate is high
+          description: More than 20% of completed reviews ended in ERROR over the last 15 minutes.
+
+      - alert: PRGuardAgentTimeouts
+        expr: sum(increase(prreviewer_agent_timeouts_total[15m])) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: PR Guard specialist agent timed out
+          description: At least one specialist or coordinator agent timed out in the last 15 minutes.
+
+      - alert: PRGuardDependencyErrors
+        expr: |
+          sum(increase(prreviewer_github_errors_total[15m])) > 5
+          or sum(increase(prreviewer_groq_errors_total[15m])) > 5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: PR Guard dependency errors are increasing
+          description: GitHub or Groq errors exceeded 5 in the last 15 minutes.

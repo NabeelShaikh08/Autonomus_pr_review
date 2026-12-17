@@ -1,0 +1,26 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    service: pr-guard
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+scrape_configs:
+  # Local observability Compose setup: the app runs on the host, while
+  # Prometheus/Grafana run in containers. In a private production network,
+  # replace host.docker.internal with the web/worker service DNS names.
+  - job_name: pr-guard-web
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["host.docker.internal:8000"]
+        labels:
+          component: web
+
+  - job_name: pr-guard-worker
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["host.docker.internal:8001"]
+        labels:
+          component: worker

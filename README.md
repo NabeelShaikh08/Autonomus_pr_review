@@ -206,7 +206,7 @@ pip install -r requirements.txt
 pytest tests/ -v
 ```
 
-63 tests covering: webhook routing, signature verification, token caching, file filtering, GitHub API retries, multi-agent review pipeline, deduplication, file-type routing, language detection, worker concurrency, and graceful shutdown.
+66 tests covering: webhook routing, signature verification, token caching, file filtering, GitHub API retries, multi-agent review pipeline, deduplication, file-type routing, language detection, worker concurrency, and graceful shutdown.
 
 ---
 
@@ -235,6 +235,26 @@ Prometheus-compatible metrics including:
 - `prreviewer_queue_depth` — current Redis queue depth
 - `prreviewer_github_errors_total{status_code}` — GitHub API errors
 - `prreviewer_groq_errors_total{error_type}` — Groq API errors
+- `prreviewer_worker_inflight_jobs` — reviews currently running in the worker
+
+**Prometheus + Grafana (local):**
+
+Start the web app on port `8000` and the worker with `WORKER_METRICS_PORT=8001`,
+set a Grafana admin password, then start the observability stack:
+
+```bash
+export GRAFANA_ADMIN_PASSWORD='choose-a-strong-local-password'
+docker compose -f docker-compose.observability.yml up -d
+```
+
+- Grafana: http://127.0.0.1:3000 — open **PR Guard → PR Guard Overview**
+- Prometheus: http://127.0.0.1:9090 — check **Status → Targets**
+
+The dashboard and datasource are provisioned from `observability/grafana/`;
+Prometheus scrape targets and alert rules live in `observability/`. The local
+Compose file binds both UIs to localhost only. In production, scrape the web
+and worker over a private network and keep Grafana authenticated; do not expose
+`/metrics` publicly.
 
 ---
 
