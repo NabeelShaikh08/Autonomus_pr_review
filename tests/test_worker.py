@@ -1,9 +1,9 @@
 """Tests for the standalone worker process."""
 
 import asyncio
-import pytest
-from unittest.mock import AsyncMock, MagicMock, patch, call
+from unittest.mock import AsyncMock, patch
 
+import pytest
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -86,8 +86,6 @@ class TestRunWorker:
              patch("app.main._handle_pr_event", slow_handler):
 
             # Stop after all jobs are processed
-            call_count_stop = [0]
-            original_is_set = lambda: call_count >= len(jobs) and current == 0
             shutdown_mock.is_set.side_effect = lambda: call_count >= len(jobs) and current == 0
 
             from app.worker import run_worker
@@ -154,7 +152,6 @@ class TestRunWorker:
             )
             # Simple: stop after processing both
             call_count = [0]
-            original = shutdown_mock.is_set
 
             def stop_after_two():
                 call_count[0] += 1

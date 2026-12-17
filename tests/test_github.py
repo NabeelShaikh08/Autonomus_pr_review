@@ -1,7 +1,8 @@
 """Tests for GitHub API interactions."""
 
-import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 
 
 def _make_resp(status_code: int, json_data=None, text: str = ""):

@@ -2,9 +2,9 @@
 
 import asyncio
 import time
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
 
 
 def _resp(status_code, text=""):
@@ -49,7 +49,7 @@ class TestAsyncGroq:
 class TestWorkerBounds:
     @pytest.mark.asyncio
     async def test_worker_does_not_prefetch_beyond_concurrency(self):
-        from app.worker import run_worker, _shutdown
+        from app.worker import _shutdown, run_worker
 
         _shutdown.clear()
         dequeue_count = 0
@@ -98,6 +98,7 @@ class TestWorkerBounds:
 class TestConfigValidation:
     def test_rejects_zero_worker_concurrency(self):
         from pydantic import ValidationError
+
         from app.config import Settings
 
         with pytest.raises(ValidationError):

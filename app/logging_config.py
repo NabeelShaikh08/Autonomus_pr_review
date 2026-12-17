@@ -6,10 +6,10 @@ the GitHub delivery ID (X-GitHub-Delivery header) so all log lines for
 one PR review can be correlated in any log aggregator.
 """
 
+import contextvars
 import json
 import logging
 import time
-import contextvars
 from typing import Any
 
 _trace_id_var: contextvars.ContextVar[str] = contextvars.ContextVar(

@@ -12,9 +12,16 @@ import asyncio
 import logging
 import signal
 
-from app.logging_config import configure_logging, set_trace_id
 from app.config import get_settings
-from app.queue import ack_review, dequeue_review, dlq_depth, nack_review, promote_due_retries, requeue_stale_processing
+from app.logging_config import configure_logging, set_trace_id
+from app.queue import (
+    ack_review,
+    dequeue_review,
+    dlq_depth,
+    nack_review,
+    promote_due_retries,
+    requeue_stale_processing,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +39,12 @@ async def run_worker(concurrency: int = 3) -> None:
 
     # Import here to avoid circular imports at module level
     from app.main import _handle_pr_event
-    from app.metrics import dlq_depth_gauge, jobs_dlq_total, jobs_retried_total, worker_inflight_jobs
+    from app.metrics import (
+        dlq_depth_gauge,
+        jobs_dlq_total,
+        jobs_retried_total,
+        worker_inflight_jobs,
+    )
 
     semaphore = asyncio.Semaphore(concurrency)
     in_flight: set[asyncio.Task] = set()

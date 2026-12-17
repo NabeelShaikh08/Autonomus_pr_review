@@ -6,7 +6,9 @@ All operations are best-effort — a DB failure never breaks a review.
 """
 
 import logging
+
 import asyncpg
+
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)

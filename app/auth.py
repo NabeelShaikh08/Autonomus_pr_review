@@ -12,9 +12,10 @@ prevents duplicate fetches within a single process.
 """
 
 import asyncio
-import time
 import logging
+import time
 from datetime import datetime
+
 import httpx
 import jwt as pyjwt
 

@@ -1,9 +1,8 @@
 """Tests for file filtering logic."""
 
-import pytest
 from unittest.mock import patch
-from app.filters import filter_files, build_diff_text
 
+from app.filters import build_diff_text, filter_files
 
 MOCK_SETTINGS = {
     "github_app_id": "1",

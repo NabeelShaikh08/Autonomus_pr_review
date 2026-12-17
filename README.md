@@ -1,5 +1,7 @@
 # Autonomous PR Reviewer
 
+[![CI](https://github.com/NabeelShaikh08/Autonomus_pr_review/actions/workflows/ci.yml/badge.svg?branch=feature%2Fpr-guard-improvements)](https://github.com/NabeelShaikh08/Autonomus_pr_review/actions/workflows/ci.yml)
+
 A production-grade GitHub App that automatically reviews every pull request using a multi-agent AI pipeline. When a PR is opened or updated, four specialist AI agents analyse the diff concurrently and post inline comments with a coordinated summary — no manual steps required.
 
 ---
@@ -315,3 +317,21 @@ and worker over a private network and keep Grafana authenticated; do not expose
 - **Token caching** — GitHub installation tokens are cached in Redis and refreshed 5 minutes before expiry
 - **Queue overflow protection** — webhooks are rejected with 503 when queue depth exceeds `MAX_QUEUE_DEPTH`
 - **Non-root Docker** — container runs as `appuser` (UID 1000), not root
+
+
+## Development
+
+Runtime dependencies live in `requirements.txt`; test/quality tools live in
+`requirements-dev.txt` and are not installed in the production Docker image.
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements-dev.txt
+make check   # Ruff + tests/coverage gate + pip-audit
+```
+
+CI runs on pushes to `main`/`feature/**` and on pull requests: tests with a
+70% coverage floor, Ruff, `pip-audit` on runtime dependencies, Gitleaks secret
+scanning, and a Docker build/import smoke check. Dependabot checks pip,
+GitHub Actions and Docker weekly.

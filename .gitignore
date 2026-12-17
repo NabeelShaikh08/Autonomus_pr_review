@@ -1,11 +1,26 @@
+# Secrets / local config
 .env
-*.pyc
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+
+# Python
 __pycache__/
+*.py[cod]
 .pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 dist/
+build/
 *.egg-info/
 .venv/
 venv/
+
+# Local tools / OS
+.claude/
+.DS_Store
 ngrok.exe
 ngrok.zip
-.claude/

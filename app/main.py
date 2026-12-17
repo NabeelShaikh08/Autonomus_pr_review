@@ -15,8 +15,8 @@ import re
 import subprocess
 import time as _time
 import uuid
-
 from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
@@ -25,7 +25,7 @@ from app.auth import get_installation_token
 from app.config import get_settings
 from app.filters import build_diff_text, filter_files
 from app.github import get_pr_details, get_pr_files, post_review
-from app.logging_config import configure_logging, get_trace_id, set_trace_id
+from app.logging_config import configure_logging, set_trace_id
 from app.queue import QueueFullError, enqueue_review
 
 logger = logging.getLogger(__name__)
@@ -67,7 +67,7 @@ async def lifespan(app: FastAPI):
     )
 
     # Init database if configured
-    from app.db import init_db, close_db
+    from app.db import close_db, init_db
     await init_db()
 
     # Start queue depth poller
@@ -214,7 +214,7 @@ async def _handle_pr_event(payload: dict, trace_id: str = "-") -> str:
                 run_review(pr_title, pr_body, diff_text),
                 timeout=_REVIEW_TIMEOUT_SECONDS,
             )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.error(
                 "Review timed out after %ds for %s/%s #%d",
                 _REVIEW_TIMEOUT_SECONDS, owner, repo_name, pr_number,
@@ -282,7 +282,7 @@ async def _handle_pr_event(payload: dict, trace_id: str = "-") -> str:
         )
 
         # Metrics
-        from app.metrics import reviews_total, review_latency_seconds
+        from app.metrics import review_latency_seconds, reviews_total
         reviews_total.labels(verdict=verdict or "UNKNOWN").inc()
         review_latency_seconds.observe(_time.monotonic() - start)
         outcome = "posted"
@@ -342,7 +342,6 @@ async def webhook(
 
     # Track all received webhooks
     from app.metrics import webhooks_received_total
-    action_label = ""
 
     if x_github_event != "pull_request":
         logger.debug("Ignoring event: %s", x_github_event)
@@ -352,7 +351,7 @@ async def webhook(
     try:
         payload = json.loads(payload_bytes)
     except json.JSONDecodeError:
-        raise HTTPException(status_code=400, detail="Invalid JSON payload")
+        raise HTTPException(status_code=400, detail="Invalid JSON payload") from None
 
     action: str = payload.get("action", "")
     webhooks_received_total.labels(event="pull_request", action=action).inc()
@@ -392,7 +391,7 @@ async def webhook(
             raise HTTPException(
                 status_code=503,
                 detail="Review queue unavailable. Please retry later.",
-            )
+            ) from None
         # Redis unavailable — local/dev fallback handles it below.
 
     # Enqueue via Redis if available, else run in-process (local/test mode)
@@ -409,13 +408,13 @@ async def webhook(
         raise HTTPException(
             status_code=503,
             detail="Reviewer is busy — too many pending reviews. Please retry later.",
-        )
+        ) from None
     except Exception:
         if not get_settings().allow_inprocess_fallback:
             raise HTTPException(
                 status_code=503,
                 detail="Review queue unavailable. Please retry later.",
-            )
+            ) from None
         # Redis unavailable — fall back to in-process background task
         logger.warning("Redis unavailable — falling back to in-process review")
         import asyncio as _asyncio
@@ -526,7 +525,7 @@ async def health() -> JSONResponse:
 
 @app.get("/metrics")
 async def metrics() -> Response:
-    from app.metrics import generate_latest, CONTENT_TYPE_LATEST
+    from app.metrics import CONTENT_TYPE_LATEST, generate_latest
     return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 

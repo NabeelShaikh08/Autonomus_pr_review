@@ -1,8 +1,9 @@
 """Tests for the multi-agent PR review pipeline."""
 
 import json
-import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 
 
 def _make_tool_call(name: str, args: dict, call_id: str = "call_1"):
@@ -190,8 +191,9 @@ class TestRunReview:
     @pytest.mark.asyncio
     async def test_retries_on_groq_rate_limit(self):
         """Rate limit error is retried; review still succeeds."""
-        from app.agent import run_review
         from groq import RateLimitError
+
+        from app.agent import run_review
 
         mock_rate_limit = RateLimitError(
             message="rate limit",
@@ -248,7 +250,7 @@ class TestRunReview:
     @pytest.mark.asyncio
     async def test_specialist_result_structured(self):
         """SpecialistResult captures issue_count and highest_risk correctly."""
-        from app.agent import _run_specialist_agent, _SECURITY_SYSTEM_PROMPT
+        from app.agent import _SECURITY_SYSTEM_PROMPT, _run_specialist_agent
 
         high_comment = _make_tool_call("add_review_comment", {
             "path": "a.py", "line": 1, "risk": "HIGH", "body": "Critical issue.",
@@ -307,7 +309,7 @@ class TestDeduplication:
 
 class TestFileTypeRouting:
     def test_security_filters_out_css(self):
-        from app.agent import _filter_diff_for_agent, _SECURITY_EXTENSIONS
+        from app.agent import _SECURITY_EXTENSIONS, _filter_diff_for_agent
         diff = (
             "### styles.css (modified)\n```diff\n+.button { color: red; }\n```\n\n"
             "### auth.py (modified)\n```diff\n+def login(): pass\n```"
@@ -334,14 +336,14 @@ class TestFileTypeRouting:
         assert "TypeScript" in langs
 
     def test_enrich_prompt_adds_hints(self):
-        from app.agent import _enrich_prompt, _LANGUAGE_SECURITY_HINTS
+        from app.agent import _LANGUAGE_SECURITY_HINTS, _enrich_prompt
         base = "Base prompt."
         result = _enrich_prompt(base, _LANGUAGE_SECURITY_HINTS, {"Python"})
         assert "eval()" in result
         assert base in result
 
     def test_enrich_prompt_no_hints_for_unknown_language(self):
-        from app.agent import _enrich_prompt, _LANGUAGE_SECURITY_HINTS
+        from app.agent import _LANGUAGE_SECURITY_HINTS, _enrich_prompt
         base = "Base prompt."
         result = _enrich_prompt(base, _LANGUAGE_SECURITY_HINTS, {"COBOL"})
         assert result == base

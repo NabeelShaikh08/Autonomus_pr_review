@@ -17,13 +17,18 @@ import asyncio
 import json
 import logging
 import re
-from dataclasses import dataclass, field
-from groq import AsyncGroq, APIError, APITimeoutError, RateLimitError
-
 import time as _time
+from dataclasses import dataclass, field
+
+from groq import APIError, APITimeoutError, AsyncGroq, RateLimitError
 
 from app.config import get_settings
-from app.metrics import groq_errors_total, agent_comments_total, agent_latency_seconds, agent_timeouts_total
+from app.metrics import (
+    agent_comments_total,
+    agent_latency_seconds,
+    agent_timeouts_total,
+    groq_errors_total,
+)
 from app.redaction import redact_secrets, sanitise_markdown
 
 logger = logging.getLogger(__name__)
@@ -572,7 +577,7 @@ async def _run_specialist_agent(
     t0 = _time.monotonic()
     try:
         await asyncio.wait_for(_run(), timeout=timeout_seconds)
-    except asyncio.TimeoutError:
+    except TimeoutError:
         logger.error("[%s] timed out after %ds", name, timeout_seconds)
         result.timed_out = True
         result.summary = f"Timed out after {timeout_seconds}s — findings may be incomplete."
@@ -696,7 +701,7 @@ async def _run_coordinator_agent(
 
     try:
         await asyncio.wait_for(_run(), timeout=timeout_seconds)
-    except asyncio.TimeoutError:
+    except TimeoutError:
         logger.error("[coordinator] timed out after %ds", timeout_seconds)
         summary_text = _format_summary(
             "The coordinator timed out synthesising specialist findings. "

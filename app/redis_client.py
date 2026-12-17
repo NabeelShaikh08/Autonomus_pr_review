@@ -4,7 +4,9 @@ Falls back gracefully when Redis is unavailable.
 """
 
 import logging
+
 import redis.asyncio as aioredis
+
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
