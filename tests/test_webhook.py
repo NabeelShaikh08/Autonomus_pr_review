@@ -15,6 +15,8 @@ def _make_settings(secret: str = SECRET):
     s.github_webhook_secret = secret
     s.log_level = "INFO"
     s.is_configured.return_value = True
+    s.validate_runtime_config.return_value = []
+    s.allow_inprocess_fallback = True
     s.github_app_id = "123"
     return s
 

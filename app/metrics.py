@@ -22,6 +22,7 @@ __all__ = [
     "agent_comments_total",
     "agent_latency_seconds",
     "agent_timeouts_total",
+    "worker_inflight_jobs",
     "generate_latest",
     "CONTENT_TYPE_LATEST",
 ]
@@ -83,4 +84,10 @@ agent_timeouts_total = Counter(
     "prreviewer_agent_timeouts_total",
     "Number of times a specialist or coordinator agent timed out",
     ["agent"],
+)
+
+
+worker_inflight_jobs = Gauge(
+    "prreviewer_worker_inflight_jobs",
+    "Reviews currently running in this worker process",
 )

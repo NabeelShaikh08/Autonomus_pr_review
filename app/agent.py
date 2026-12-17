@@ -18,12 +18,13 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field
-from groq import Groq, APIError, APITimeoutError, RateLimitError
+from groq import AsyncGroq, APIError, APITimeoutError, RateLimitError
 
 import time as _time
 
 from app.config import get_settings
 from app.metrics import groq_errors_total, agent_comments_total, agent_latency_seconds, agent_timeouts_total
+from app.redaction import redact_secrets, sanitise_markdown
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +63,10 @@ _MAX_TOKENS = 4096
 _MAX_ITERATIONS = 10
 _GROQ_MAX_RETRIES = 3
 _GROQ_RETRY_BACKOFF = 2  # seconds
+_MAX_COMMENTS_PER_SPECIALIST = 20
+_MAX_COMMENT_CHARS = 4_000
+_VALID_RISKS = {"LOW", "MEDIUM", "HIGH"}
+_VALID_VERDICTS = {"APPROVED", "NEEDS_WORK", "CRITICAL"}
 
 # Patterns that could hijack the AI's behaviour if injected via PR content
 _INJECTION_PATTERNS = re.compile(
@@ -73,19 +78,116 @@ _INJECTION_PATTERNS = re.compile(
     r"|<\s*/?system\s*>)",
 )
 
-_groq_client: Groq | None = None
+_groq_client: AsyncGroq | None = None
 
 
-def _get_groq_client() -> Groq:
+def _get_groq_client() -> AsyncGroq:
     global _groq_client
     if _groq_client is None:
-        _groq_client = Groq(api_key=get_settings().groq_api_key)
+        # Application-level retries below own the retry policy; disabling SDK
+        # retries prevents the two layers multiplying attempts.
+        _groq_client = AsyncGroq(
+            api_key=get_settings().groq_api_key,
+            timeout=180,
+            max_retries=0,
+        )
     return _groq_client
 
 
-def _sanitize(text: str) -> str:
-    """Replace known prompt-injection patterns with a safe placeholder."""
-    return _INJECTION_PATTERNS.sub("[REDACTED]", text)
+def _sanitize(text: object) -> str:
+    """Redact secrets/injection phrases and neutralise prompt delimiters."""
+    result = redact_secrets(text)
+    result = _INJECTION_PATTERNS.sub("[REDACTED]", result)
+    return re.sub(r"</\s*(diff|pr_metadata|system)\s*>", "[REDACTED_TAG]", result, flags=re.I)
+
+
+
+def _valid_diff_lines(diff_text: str) -> set[tuple[str, int]]:
+    """Parse formatted diff text into valid (path, right-side line) pairs."""
+    valid: set[tuple[str, int]] = set()
+    current_path: str | None = None
+    right_line: int | None = None
+    in_diff = False
+
+    for line in diff_text.splitlines():
+        if line.startswith("### "):
+            header = line[4:].strip()
+            match = re.match(r"^(.*) \((?:added|modified|removed|renamed)\)$", header)
+            current_path = match.group(1) if match else header
+            right_line = None
+            in_diff = False
+            continue
+        if line.startswith("```diff"):
+            in_diff = True
+            continue
+        if line.startswith("```"):
+            in_diff = False
+            continue
+        if not in_diff or current_path is None:
+            continue
+        hunk = re.match(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", line)
+        if hunk:
+            right_line = int(hunk.group(1))
+            continue
+        if right_line is None:
+            continue
+        if line.startswith("+") and not line.startswith("+++"):
+            valid.add((current_path, right_line))
+            right_line += 1
+        elif line.startswith("-") and not line.startswith("---"):
+            continue
+        elif line.startswith("\\"):
+            continue
+        else:
+            # Context line (usually prefixed with a space).
+            valid.add((current_path, right_line))
+            right_line += 1
+    return valid
+
+
+def _normalise_comment(
+    fn_args: dict,
+    agent_name: str,
+    valid_lines: set[tuple[str, int]] | None,
+) -> dict | None:
+    """Validate one model-supplied comment before it can reach GitHub."""
+    if not isinstance(fn_args, dict):
+        return None
+    path = fn_args.get("path")
+    path = path.strip()[:500] if isinstance(path, str) else ""
+    raw_line = fn_args.get("line")
+    if isinstance(raw_line, bool):
+        line = None
+    elif isinstance(raw_line, int):
+        line = raw_line
+    elif isinstance(raw_line, str) and raw_line.strip().isdigit():
+        line = int(raw_line.strip())
+    else:
+        line = None
+    if line is not None and line <= 0:
+        line = None
+
+    risk = str(fn_args.get("risk", "LOW")).strip().upper()
+    if risk not in _VALID_RISKS:
+        risk = "LOW"
+
+    raw_body = sanitise_markdown(fn_args.get("body", ""), max_chars=_MAX_COMMENT_CHARS).strip()
+    if not raw_body:
+        return None
+
+    # If we could parse the diff, only exact right-side lines may be inline.
+    # Invalid positions are preserved as overflow notes by post_review().
+    if valid_lines and (path, line) not in valid_lines:
+        line = None
+
+    return {
+        "path": path,
+        "line": line,
+        "risk": risk,
+        "raw_body": raw_body,
+        "body": _format_comment(risk, raw_body),
+        "agent": agent_name,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -205,7 +307,7 @@ When done (or if nothing found), call `set_specialist_done` with a one-sentence 
 
 _COORDINATOR_SYSTEM_PROMPT = """\
 You are the lead reviewer coordinating a multi-agent PR review. You will receive findings from \
-three specialist reviewers (security, logic, performance) and must produce the final review summary.
+four specialist reviewers (security, logic, performance, tests) and must produce the final review summary.
 
 Your responsibilities:
 1. Read all specialist findings carefully.
@@ -343,12 +445,12 @@ def _format_comment(risk: str, body: str) -> str:
 # Core: single agentic loop (shared by all agents)
 # ---------------------------------------------------------------------------
 
-async def _call_groq(client: Groq, messages: list, tools: list) -> object:
+async def _call_groq(client: AsyncGroq, messages: list, tools: list) -> object:
     """Call Groq with retry on transient errors. Returns the response object."""
     settings = get_settings()
     for attempt in range(1, _GROQ_MAX_RETRIES + 1):
         try:
-            return client.chat.completions.create(
+            return await client.chat.completions.create(
                 model=settings.groq_model,
                 max_tokens=_MAX_TOKENS,
                 tools=tools,
@@ -359,12 +461,14 @@ async def _call_groq(client: Groq, messages: list, tools: list) -> object:
             groq_errors_total.labels(error_type="rate_limit").inc()
             wait = _GROQ_RETRY_BACKOFF * attempt
             logger.warning("Groq rate limit; retrying in %ds (attempt %d)", wait, attempt)
-            await asyncio.sleep(wait)
+            if attempt < _GROQ_MAX_RETRIES:
+                await asyncio.sleep(wait)
         except APITimeoutError:
             groq_errors_total.labels(error_type="timeout").inc()
             wait = _GROQ_RETRY_BACKOFF * attempt
             logger.warning("Groq timeout; retrying in %ds (attempt %d)", wait, attempt)
-            await asyncio.sleep(wait)
+            if attempt < _GROQ_MAX_RETRIES:
+                await asyncio.sleep(wait)
         except APIError as e:
             groq_errors_total.labels(error_type="api_error").inc()
             if attempt < _GROQ_MAX_RETRIES and e.status_code in (500, 502, 503, 504):
@@ -379,6 +483,7 @@ async def _run_specialist_agent(
     system_prompt: str,
     user_message: str,
     timeout_seconds: int = 180,
+    valid_lines: set[tuple[str, int]] | None = None,
 ) -> SpecialistResult:
     """
     Run one specialist agent loop.
@@ -428,28 +533,25 @@ async def _run_specialist_agent(
                     fn_args = {}
 
                 if fn_name == "add_review_comment":
-                    risk = fn_args.get("risk", "LOW")
-                    raw_body = fn_args.get("body", "")
-                    comment = {
-                        "path": fn_args.get("path", ""),
-                        "line": fn_args.get("line", 1),
-                        "risk": risk,
-                        "raw_body": raw_body,
-                        "body": _format_comment(risk, raw_body),
-                        "agent": name,
-                    }
-                    result.comments.append(comment)
-                    result.issue_count += 1
-                    if _risk_rank.get(risk, 0) > _risk_rank.get(result.highest_risk, 0):
-                        result.highest_risk = risk
-                    logger.debug(
-                        "[%s] comment: %s line %d [%s]",
-                        name, fn_args.get("path"), fn_args.get("line"), risk,
-                    )
-                    tool_result = "Comment recorded."
+                    comment = _normalise_comment(fn_args, name, valid_lines)
+                    if comment is None:
+                        tool_result = "Comment ignored: missing or invalid body."
+                    elif len(result.comments) >= _MAX_COMMENTS_PER_SPECIALIST:
+                        tool_result = "Comment limit reached for this specialist."
+                    else:
+                        risk = comment["risk"]
+                        result.comments.append(comment)
+                        result.issue_count += 1
+                        if _risk_rank.get(risk, 0) > _risk_rank.get(result.highest_risk, 0):
+                            result.highest_risk = risk
+                        logger.debug(
+                            "[%s] comment: %s line %s [%s]",
+                            name, comment["path"], comment["line"], risk,
+                        )
+                        tool_result = "Comment recorded."
 
                 elif fn_name == "set_specialist_done":
-                    result.summary = fn_args.get("summary", "No issues found.")
+                    result.summary = sanitise_markdown(fn_args.get("summary", "No issues found."), max_chars=1_000).strip() or "No issues found."
                     done = True
                     tool_result = "Specialist review complete."
 
@@ -563,9 +665,18 @@ async def _run_coordinator_agent(
                     fn_args = {}
 
                 if fn_name == "set_review_summary":
+                    verdict = str(fn_args.get("verdict", "NEEDS_WORK")).strip().upper()
+                    if verdict not in _VALID_VERDICTS:
+                        verdict = "NEEDS_WORK"
+                    # Deterministic floor: incomplete analysis or any finding
+                    # must never be presented as an approval.
+                    if verdict == "APPROVED" and (
+                        all_comments or any(r.timed_out for r in results)
+                    ):
+                        verdict = "NEEDS_WORK"
                     summary_text = _format_summary(
-                        fn_args.get("summary", ""),
-                        fn_args.get("verdict", "NEEDS_WORK"),
+                        sanitise_markdown(fn_args.get("summary", ""), max_chars=10_000),
+                        verdict,
                     )
                     done = True
                     tool_result = "Summary recorded."
@@ -788,6 +899,12 @@ async def run_review(
     specialist_timeout = settings.specialist_timeout_seconds
     coordinator_timeout = settings.coordinator_timeout_seconds
 
+    # Defence in depth: recognised secrets never reach the LLM provider.
+    pr_title = redact_secrets(pr_title)
+    pr_body = redact_secrets(pr_body)
+    diff_text = redact_secrets(diff_text)
+    valid_lines = _valid_diff_lines(diff_text)
+
     # Detect languages in diff for prompt enrichment
     languages = _detect_languages(diff_text)
     if languages:
@@ -826,19 +943,19 @@ async def run_review(
     results: list[SpecialistResult] = list(await asyncio.gather(
         _run_specialist_agent(
             "security", security_prompt,
-            _make_user_message(security_diff), specialist_timeout,
+            _make_user_message(security_diff), specialist_timeout, valid_lines,
         ),
         _run_specialist_agent(
             "logic", _LOGIC_SYSTEM_PROMPT,
-            _make_user_message(logic_diff), specialist_timeout,
+            _make_user_message(logic_diff), specialist_timeout, valid_lines,
         ),
         _run_specialist_agent(
             "performance", performance_prompt,
-            _make_user_message(performance_diff), specialist_timeout,
+            _make_user_message(performance_diff), specialist_timeout, valid_lines,
         ),
         _run_specialist_agent(
             "tests", _TESTS_SYSTEM_PROMPT,
-            _make_user_message(tests_diff), specialist_timeout,
+            _make_user_message(tests_diff), specialist_timeout, valid_lines,
         ),
     ))
 

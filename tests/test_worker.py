@@ -118,7 +118,7 @@ class TestRunWorker:
              patch("app.main._handle_pr_event", slow_handler):
 
             # Shut down immediately after dequeuing — task still in flight
-            shutdown_mock.is_set.side_effect = [False, True, True, True]
+            shutdown_mock.is_set.side_effect = [False, False, True]
 
             from app.worker import run_worker
             await run_worker(concurrency=1)

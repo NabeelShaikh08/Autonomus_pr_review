@@ -53,10 +53,11 @@ async def lifespan(app: FastAPI):
     settings = get_settings()
     configure_logging(settings.log_level)
 
-    if not settings.is_configured():
+    config_errors = settings.validate_runtime_config()
+    if config_errors:
         raise RuntimeError(
-            "Missing required environment variables. "
-            "Copy .env.example to .env and fill in all values."
+            "Invalid configuration: " + "; ".join(config_errors)
+            + ". Copy .env.example to .env and fill in all values."
         )
 
     logger.info(
@@ -151,9 +152,14 @@ async def _handle_pr_event(payload: dict, trace_id: str = "-") -> None:
         pr_number, owner, repo_name, commit_sha[:7],
     )
 
+    async def _refresh_token() -> str:
+        return await get_installation_token(installation_id, force_refresh=True)
+
     try:
         token = await get_installation_token(installation_id)
-        raw_files = await get_pr_files(owner, repo_name, pr_number, token)
+        raw_files = await get_pr_files(
+            owner, repo_name, pr_number, token, token_refresher=_refresh_token
+        )
         reviewable = filter_files(raw_files)
 
         if not reviewable:
@@ -204,6 +210,7 @@ async def _handle_pr_event(payload: dict, trace_id: str = "-") -> None:
             token=token,
             summary=summary,
             comments=comments,
+            token_refresher=_refresh_token,
         )
 
         logger.info(
@@ -304,7 +311,12 @@ async def webhook(
     except HTTPException:
         raise
     except Exception:
-        pass  # Redis unavailable — let it through, fallback handles it
+        if not get_settings().allow_inprocess_fallback:
+            raise HTTPException(
+                status_code=503,
+                detail="Review queue unavailable. Please retry later.",
+            )
+        # Redis unavailable — local/dev fallback handles it below.
 
     # Enqueue via Redis if available, else run in-process (local/test mode)
     try:
@@ -317,6 +329,11 @@ async def webhook(
                 status_code=202,
             )
     except Exception:
+        if not get_settings().allow_inprocess_fallback:
+            raise HTTPException(
+                status_code=503,
+                detail="Review queue unavailable. Please retry later.",
+            )
         # Redis unavailable — fall back to in-process background task
         logger.warning("Redis unavailable — falling back to in-process review")
         import asyncio as _asyncio
@@ -326,57 +343,99 @@ async def webhook(
 
 
 # ---------------------------------------------------------------------------
-# Health check
+# Health checks
 # ---------------------------------------------------------------------------
+
+_health_cache: tuple[float, dict[str, str]] | None = None
+_HEALTH_CACHE_SECONDS = 15
+
+
+async def _dependency_checks() -> dict[str, str]:
+    """Run dependency checks in parallel, cached briefly to avoid amplification."""
+    global _health_cache
+    now = _time.monotonic()
+    if _health_cache and now - _health_cache[0] < _HEALTH_CACHE_SECONDS:
+        return dict(_health_cache[1])
+
+    import httpx
+
+    async def _check_url(url: str, ok_statuses: set[int] | None = None) -> str:
+        try:
+            async with httpx.AsyncClient() as client:
+                response = await client.get(url, timeout=5)
+            if ok_statuses is not None:
+                return "ok" if response.status_code in ok_statuses else "degraded"
+            return "ok" if response.status_code < 500 else "degraded"
+        except Exception:
+            return "unreachable"
+
+    async def _check_redis() -> tuple[str, str]:
+        from app.queue import queue_depth
+        from app.redis_client import get_redis
+        try:
+            redis = await get_redis()
+            await redis.ping()
+            return "ok", str(await queue_depth())
+        except Exception:
+            return "unreachable", "unavailable"
+
+    async def _check_postgres() -> tuple[str, str | None]:
+        from app.db import _pool as db_pool
+        try:
+            if db_pool is None:
+                return "not_configured", None
+            async with db_pool.acquire() as conn:
+                await conn.fetchval("SELECT 1")
+            return "ok", None
+        except Exception:
+            return "unreachable", None
+
+    github, groq, (redis, queue_depth_value), (postgres, _) = await asyncio.gather(
+        _check_url("https://api.github.com", {200, 301}),
+        _check_url("https://api.groq.com"),
+        _check_redis(),
+        _check_postgres(),
+    )
+    checks = {
+        "github": github,
+        "groq": groq,
+        "redis": redis,
+        "queue_depth": queue_depth_value,
+        "postgres": postgres,
+    }
+    _health_cache = (now, dict(checks))
+    return checks
+
+
+def _overall_health(checks: dict[str, str]) -> str:
+    return "ok" if all(
+        checks.get(key) in ("ok", "not_configured")
+        for key in ("github", "groq", "redis", "postgres")
+    ) else "degraded"
+
+
+@app.get("/health/live")
+async def health_live() -> JSONResponse:
+    """Cheap liveness check: the process is up and able to serve HTTP."""
+    return JSONResponse({"status": "ok"})
+
+
+@app.get("/health/ready")
+async def health_ready() -> JSONResponse:
+    """Readiness check with a truthful HTTP status for load balancers."""
+    checks = await _dependency_checks()
+    overall = _overall_health(checks)
+    return JSONResponse(
+        {"status": overall, "checks": checks},
+        status_code=200 if overall == "ok" else 503,
+    )
+
 
 @app.get("/health")
 async def health() -> JSONResponse:
-    import httpx
-    checks: dict[str, str] = {}
-
-    try:
-        async with httpx.AsyncClient() as client:
-            r = await client.get("https://api.github.com", timeout=5)
-        checks["github"] = "ok" if r.status_code in (200, 301) else "degraded"
-    except Exception:
-        checks["github"] = "unreachable"
-
-    try:
-        async with httpx.AsyncClient() as client:
-            r = await client.get("https://api.groq.com", timeout=5)
-        checks["groq"] = "ok" if r.status_code < 500 else "degraded"
-    except Exception:
-        checks["groq"] = "unreachable"
-
-    from app.queue import queue_depth
-    from app.redis_client import get_redis
-    try:
-        r = await get_redis()
-        await r.ping()
-        depth = await queue_depth()
-        checks["redis"] = "ok"
-        checks["queue_depth"] = str(depth)
-    except Exception:
-        checks["redis"] = "unreachable"
-        checks["queue_depth"] = "unavailable"
-
-    from app.db import _pool as db_pool
-    try:
-        if db_pool is None:
-            checks["postgres"] = "not_configured"
-        else:
-            async with db_pool.acquire() as conn:
-                row = await conn.fetchrow("SELECT COUNT(*) AS total FROM reviews")
-                checks["postgres"] = "ok"
-                checks["total_reviews"] = str(row["total"])
-    except Exception:
-        checks["postgres"] = "unreachable"
-
-    overall = "ok" if all(
-        v in ("ok", "not_configured") for k, v in checks.items()
-        if k in ("github", "groq", "redis", "postgres")
-    ) else "degraded"
-    return JSONResponse({"status": overall, "checks": checks})
+    """Backward-compatible health response (always HTTP 200)."""
+    checks = await _dependency_checks()
+    return JSONResponse({"status": _overall_health(checks), "checks": checks})
 
 
 # ---------------------------------------------------------------------------

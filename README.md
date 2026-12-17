@@ -121,6 +121,8 @@ Optional tuning:
 | `MAX_PATCH_CHARS` | `80000` | Truncate diff beyond this size |
 | `MAX_QUEUE_DEPTH` | `100` | Reject webhooks when queue is this deep |
 | `WORKER_CONCURRENCY` | `3` | Concurrent reviews per worker |
+| `WORKER_METRICS_PORT` | `8001` | Worker Prometheus port; set `0` to disable |
+| `ALLOW_INPROCESS_FALLBACK` | `true` | Set `false` in production so Redis outages return `503` instead of running reviews in the web process |
 | `DEDUP_TTL_SECONDS` | `3600` | How long to remember delivery IDs |
 | `SPECIALIST_TIMEOUT_SECONDS` | `180` | Per-agent timeout (3 min) |
 | `COORDINATOR_TIMEOUT_SECONDS` | `120` | Coordinator timeout (2 min) |
@@ -204,15 +206,17 @@ pip install -r requirements.txt
 pytest tests/ -v
 ```
 
-52 tests covering: webhook routing, signature verification, token caching, file filtering, GitHub API retries, multi-agent review pipeline, deduplication, file-type routing, language detection, worker concurrency, and graceful shutdown.
+63 tests covering: webhook routing, signature verification, token caching, file filtering, GitHub API retries, multi-agent review pipeline, deduplication, file-type routing, language detection, worker concurrency, and graceful shutdown.
 
 ---
 
 ## Observability
 
-**Health check:**
+**Health checks:**
 ```
-GET /health
+GET /health/live   # cheap process liveness
+GET /health/ready  # cached dependency readiness; HTTP 503 when degraded
+GET /health        # backward-compatible dependency summary
 ```
 Returns status of GitHub API, Groq API, Redis, PostgreSQL, and current queue depth.
 
@@ -220,6 +224,8 @@ Returns status of GitHub API, Groq API, Redis, PostgreSQL, and current queue dep
 ```
 GET /metrics
 ```
+The web process serves webhook/queue metrics here. The worker serves review and
+agent metrics on `WORKER_METRICS_PORT` (default `8001`); scrape both processes.
 Prometheus-compatible metrics including:
 - `prreviewer_reviews_total{verdict}` — reviews by outcome
 - `prreviewer_review_latency_seconds` — end-to-end latency histogram
@@ -247,6 +253,7 @@ Prometheus-compatible metrics including:
 │   ├── db.py             # PostgreSQL audit log
 │   ├── redis_client.py   # Shared Redis connection pool
 │   ├── metrics.py        # Prometheus metrics definitions
+│   ├── redaction.py      # Secret redaction + Markdown sanitisation
 │   └── logging_config.py # Structured JSON logging + trace IDs
 ├── tests/
 │   ├── test_agent.py     # Multi-agent pipeline, deduplication, routing

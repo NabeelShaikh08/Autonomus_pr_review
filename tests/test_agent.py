@@ -2,7 +2,7 @@
 
 import json
 import pytest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 
 def _make_tool_call(name: str, args: dict, call_id: str = "call_1"):
@@ -57,6 +57,7 @@ class TestRunReview:
         from app.agent import run_review
 
         mock_client = MagicMock()
+        mock_client.chat.completions.create = AsyncMock()
         mock_client.chat.completions.create.side_effect = [
             _done_response("security"),
             _done_response("logic"),
@@ -88,6 +89,7 @@ class TestRunReview:
         }, call_id="p1")
 
         mock_client = MagicMock()
+        mock_client.chat.completions.create = AsyncMock()
         mock_client.chat.completions.create.side_effect = [
             _make_response(tool_calls=[sec_comment]),
             _make_response(tool_calls=[_make_tool_call("set_specialist_done", {"summary": "SQL injection found."}, call_id="sd1")]),
@@ -121,6 +123,7 @@ class TestRunReview:
         }, call_id="l1")
 
         mock_client = MagicMock()
+        mock_client.chat.completions.create = AsyncMock()
         mock_client.chat.completions.create.side_effect = [
             _make_response(tool_calls=[sec_comment]),
             _make_response(tool_calls=[_make_tool_call("set_specialist_done", {"summary": "Injection."}, call_id="sd1")]),
@@ -147,6 +150,7 @@ class TestRunReview:
         empty_resp.choices = []
 
         mock_client = MagicMock()
+        mock_client.chat.completions.create = AsyncMock()
         mock_client.chat.completions.create.return_value = empty_resp
 
         with patch("app.agent._get_groq_client", return_value=mock_client), \
@@ -167,6 +171,7 @@ class TestRunReview:
         bad_tc.function.arguments = "not valid json {"
 
         mock_client = MagicMock()
+        mock_client.chat.completions.create = AsyncMock()
         mock_client.chat.completions.create.side_effect = [
             _make_response(tool_calls=[bad_tc]),
             _make_response(tool_calls=[_make_tool_call("set_specialist_done", {"summary": "Done."}, call_id="sd1")]),
@@ -195,6 +200,7 @@ class TestRunReview:
         )
 
         mock_client = MagicMock()
+        mock_client.chat.completions.create = AsyncMock()
         mock_client.chat.completions.create.side_effect = [
             mock_rate_limit,
             _done_response("security"),
@@ -222,6 +228,7 @@ class TestRunReview:
         }, call_id="t1")
 
         mock_client = MagicMock()
+        mock_client.chat.completions.create = AsyncMock()
         mock_client.chat.completions.create.side_effect = [
             _done_response("security"),
             _done_response("logic"),
@@ -251,6 +258,7 @@ class TestRunReview:
         }, call_id="c2")
 
         mock_client = MagicMock()
+        mock_client.chat.completions.create = AsyncMock()
         mock_client.chat.completions.create.side_effect = [
             _make_response(tool_calls=[high_comment, low_comment]),
             _make_response(tool_calls=[_make_tool_call("set_specialist_done", {"summary": "Two issues."}, call_id="d1")]),

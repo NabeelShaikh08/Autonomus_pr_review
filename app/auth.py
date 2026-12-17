@@ -51,15 +51,41 @@ def _build_jwt() -> str:
     return pyjwt.encode(payload, raw, algorithm="RS256")
 
 
-async def _get_from_redis(installation_id: int) -> str | None:
-    """Return cached token from Redis, or None if missing/unavailable."""
+async def _get_from_redis(installation_id: int) -> tuple[str, float] | None:
+    """Return (token, local_expiry) from Redis, or None if unavailable.
+
+    Redis TTL already ends five minutes before GitHub expiry. Deriving the
+    local expiry from the remaining TTL prevents a token read near the end of
+    its Redis life from being trusted locally for another 55 minutes.
+    """
     try:
         from app.redis_client import get_redis
         r = await get_redis()
-        value = await r.get(f"{_REDIS_KEY_PREFIX}{installation_id}")
-        return value  # None if key missing
+        key = f"{_REDIS_KEY_PREFIX}{installation_id}"
+        value = await r.get(key)
+        if not value:
+            return None
+        ttl_ms = await r.pttl(key)
+        if ttl_ms and ttl_ms > 0:
+            # Add back the buffer that was subtracted when storing, because
+            # callers apply the same buffer when checking local expiry.
+            expires_at = time.time() + (ttl_ms / 1000) + _TOKEN_EXPIRY_BUFFER
+        else:
+            expires_at = time.time() + _TOKEN_EXPIRY_BUFFER + 60
+        return value, expires_at
     except Exception:
         return None
+
+
+async def invalidate_installation_token(installation_id: int) -> None:
+    """Drop cached token state after GitHub rejects a token with 401."""
+    _local_cache.pop(installation_id, None)
+    try:
+        from app.redis_client import get_redis
+        r = await get_redis()
+        await r.delete(f"{_REDIS_KEY_PREFIX}{installation_id}")
+    except Exception:
+        pass
 
 
 async def _set_in_redis(installation_id: int, token: str, expires_at: float) -> None:
@@ -73,7 +99,7 @@ async def _set_in_redis(installation_id: int, token: str, expires_at: float) -> 
         pass  # Redis unavailable — in-process cache is the fallback
 
 
-async def get_installation_token(installation_id: int) -> str:
+async def get_installation_token(installation_id: int, *, force_refresh: bool = False) -> str:
     """
     Return a valid installation access token.
 
@@ -84,8 +110,11 @@ async def get_installation_token(installation_id: int) -> str:
 
     A per-installation asyncio lock prevents duplicate fetches within one process.
     """
+    if force_refresh:
+        await invalidate_installation_token(installation_id)
+
     # 1. In-process cache (fast path — no lock needed for reads)
-    cached = _local_cache.get(installation_id)
+    cached = None if force_refresh else _local_cache.get(installation_id)
     if cached:
         token, expires_at = cached
         if time.time() < expires_at - _TOKEN_EXPIRY_BUFFER:
@@ -97,7 +126,7 @@ async def get_installation_token(installation_id: int) -> str:
 
     async with lock:
         # Re-check in-process cache (another coroutine may have fetched already)
-        cached = _local_cache.get(installation_id)
+        cached = None if force_refresh else _local_cache.get(installation_id)
         if cached:
             token, expires_at = cached
             if time.time() < expires_at - _TOKEN_EXPIRY_BUFFER:
@@ -105,14 +134,13 @@ async def get_installation_token(installation_id: int) -> str:
                 return token
 
         # 2. Redis cache (shared across worker instances)
-        token = await _get_from_redis(installation_id)
-        if token:
-            # Store in local cache with a conservative 55-min expiry
-            # (Redis TTL already accounts for the buffer)
-            expires_at = time.time() + 3300
-            _local_cache[installation_id] = (token, expires_at)
-            logger.debug("Using Redis cached token for installation %d", installation_id)
-            return token
+        if not force_refresh:
+            redis_cached = await _get_from_redis(installation_id)
+            if redis_cached:
+                token, expires_at = redis_cached
+                _local_cache[installation_id] = (token, expires_at)
+                logger.debug("Using Redis cached token for installation %d", installation_id)
+                return token
 
         # 3. Fetch from GitHub API
         jwt_token = _build_jwt()

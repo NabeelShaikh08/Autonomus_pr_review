@@ -27,28 +27,65 @@ def _handle_signal(sig, frame):
 
 
 async def run_worker(concurrency: int = 3) -> None:
+    if concurrency < 1:
+        raise ValueError("worker concurrency must be at least 1")
+
     # Import here to avoid circular imports at module level
     from app.main import _handle_pr_event
+    from app.metrics import worker_inflight_jobs
 
     semaphore = asyncio.Semaphore(concurrency)
     in_flight: set[asyncio.Task] = set()
 
     async def process_one(job: dict) -> None:
-        async with semaphore:
+        """Process one job. The caller has already acquired the semaphore."""
+        try:
             delivery_id = job.get("delivery_id", "-")
-            set_trace_id(delivery_id)
+            payload = job.get("payload")
+            if not isinstance(payload, dict):
+                logger.error("Skipping malformed job for delivery %s", delivery_id)
+                return
+            set_trace_id(str(delivery_id))
             logger.info("Processing delivery %s", delivery_id)
-            await _handle_pr_event(job["payload"], delivery_id)
+            await _handle_pr_event(payload, str(delivery_id))
+        except Exception:
+            logger.exception("Worker job failed")
+        finally:
+            semaphore.release()
+
+    def _task_done(task: asyncio.Task) -> None:
+        in_flight.discard(task)
+        worker_inflight_jobs.set(len(in_flight))
+        if not task.cancelled() and task.exception() is not None:
+            logger.error("Worker task ended with an error", exc_info=task.exception())
 
     logger.info("Worker started (concurrency=%d)", concurrency)
 
     while not _shutdown.is_set():
-        job = await dequeue_review(timeout=2)
-        if job is None:
+        # Acquire before dequeuing so this worker never prefetches more jobs
+        # than it can run. This preserves queue depth/fairness for other
+        # workers and bounds the number of jobs held only in memory.
+        await semaphore.acquire()
+        if _shutdown.is_set():
+            semaphore.release()
+            break
+
+        try:
+            job = await dequeue_review(timeout=2)
+        except Exception:
+            semaphore.release()
+            logger.exception("Failed to dequeue review job; retrying shortly")
+            await asyncio.sleep(1)
             continue
+
+        if job is None:
+            semaphore.release()
+            continue
+
         task = asyncio.create_task(process_one(job))
         in_flight.add(task)
-        task.add_done_callback(in_flight.discard)
+        worker_inflight_jobs.set(len(in_flight))
+        task.add_done_callback(_task_done)
 
     # Drain in-flight tasks before exiting
     if in_flight:
@@ -58,14 +95,44 @@ async def run_worker(concurrency: int = 3) -> None:
     logger.info("Worker shutdown complete")
 
 
+async def _run_worker_with_services(concurrency: int, metrics_port: int) -> None:
+    """Initialise worker-owned services, run, then close them cleanly."""
+    from app.db import close_db, init_db
+
+    if metrics_port:
+        try:
+            from prometheus_client import start_http_server
+
+            start_http_server(metrics_port)
+            logger.info("Worker metrics listening on port %d", metrics_port)
+        except Exception:
+            # Metrics must never prevent reviews from running.
+            logger.exception("Failed to start worker metrics server")
+
+    await init_db()
+    try:
+        await run_worker(concurrency=concurrency)
+    finally:
+        await close_db()
+
+
 def main() -> None:
     settings = get_settings()
     configure_logging(settings.log_level)
 
+    errors = settings.validate_runtime_config()
+    if errors:
+        raise RuntimeError("Invalid worker configuration: " + "; ".join(errors))
+
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
 
-    asyncio.run(run_worker(concurrency=settings.worker_concurrency))
+    asyncio.run(
+        _run_worker_with_services(
+            concurrency=settings.worker_concurrency,
+            metrics_port=settings.worker_metrics_port,
+        )
+    )
 
 
 if __name__ == "__main__":
