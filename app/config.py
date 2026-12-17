@@ -31,6 +31,9 @@ class Settings(BaseSettings):
     worker_concurrency: int = Field(default=3, gt=0, le=64)
     worker_metrics_port: int = Field(default=8001, ge=0, le=65535)
     dedup_ttl_seconds: int = Field(default=3600, gt=0, le=604800)
+    max_job_attempts: int = Field(default=3, gt=0, le=10)
+    retry_backoff_seconds: int = Field(default=30, gt=0, le=3600)
+    job_visibility_timeout_seconds: int = Field(default=1200, gt=60, le=86400)
 
     # Behaviour
     max_files_per_review: int = Field(default=50, gt=0, le=300)

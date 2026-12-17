@@ -71,3 +71,12 @@ groups:
         annotations:
           summary: PR Guard dependency errors are increasing
           description: GitHub or Groq errors exceeded 5 in the last 15 minutes.
+
+      - alert: PRGuardDLQNotEmpty
+        expr: prreviewer_dlq_depth > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: PR Guard dead-letter queue is not empty
+          description: At least one review job exhausted retries or was poisoned and needs inspection.

@@ -122,6 +122,9 @@ Optional tuning:
 | `MAX_QUEUE_DEPTH` | `100` | Reject webhooks when queue is this deep |
 | `WORKER_CONCURRENCY` | `3` | Concurrent reviews per worker |
 | `WORKER_METRICS_PORT` | `8001` | Worker Prometheus port; set `0` to disable |
+| `MAX_JOB_ATTEMPTS` | `3` | Attempts before a failing job moves to the DLQ |
+| `RETRY_BACKOFF_SECONDS` | `30` | Base retry delay; doubles each attempt with jitter |
+| `JOB_VISIBILITY_TIMEOUT_SECONDS` | `1200` | Time before an abandoned processing job is reaped |
 | `ALLOW_INPROCESS_FALLBACK` | `true` | Set `false` in production so Redis outages return `503` instead of running reviews in the web process |
 | `DEDUP_TTL_SECONDS` | `3600` | How long to remember delivery IDs |
 | `SPECIALIST_TIMEOUT_SECONDS` | `180` | Per-agent timeout (3 min) |
@@ -206,7 +209,7 @@ pip install -r requirements.txt
 pytest tests/ -v
 ```
 
-66 tests covering: webhook routing, signature verification, token caching, file filtering, GitHub API retries, multi-agent review pipeline, deduplication, file-type routing, language detection, worker concurrency, and graceful shutdown.
+74 tests covering: webhook routing, signature verification, token caching, file filtering, GitHub API retries, multi-agent review pipeline, deduplication, file-type routing, language detection, worker concurrency, and graceful shutdown.
 
 ---
 
@@ -236,6 +239,19 @@ Prometheus-compatible metrics including:
 - `prreviewer_github_errors_total{status_code}` — GitHub API errors
 - `prreviewer_groq_errors_total{error_type}` — Groq API errors
 - `prreviewer_worker_inflight_jobs` — reviews currently running in the worker
+- `prreviewer_jobs_retried_total` / `prreviewer_jobs_dlq_total` — retry and DLQ moves
+- `prreviewer_dlq_depth` — jobs waiting for manual inspection in the DLQ
+- `prreviewer_stale_reviews_skipped_total` — obsolete head SHAs skipped
+
+**Reliable queue processing:** enqueue is atomic (delivery dedup + capacity
+check + latest-SHA marker + push in one Redis script). Workers claim jobs into
+a processing list and ack only after handling; failures retry with exponential
+backoff and jitter up to `MAX_JOB_ATTEMPTS`, then move to the
+`pr_review_dlq` dead-letter list. A maintenance loop promotes due retries and
+reaps jobs abandoned in processing after the visibility timeout. Reviews are
+idempotent per `owner/repo#PR@headSHA`, and obsolete head SHAs are skipped
+before review and again before posting (latest-wins coalescing for rapid
+pushes). Legacy queued jobs without a version field are still processed.
 
 **Prometheus + Grafana (local):**
 

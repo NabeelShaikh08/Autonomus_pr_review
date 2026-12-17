@@ -26,7 +26,7 @@ from app.config import get_settings
 from app.filters import build_diff_text, filter_files
 from app.github import get_pr_details, get_pr_files, post_review
 from app.logging_config import configure_logging, get_trace_id, set_trace_id
-from app.queue import enqueue_review
+from app.queue import QueueFullError, enqueue_review
 
 logger = logging.getLogger(__name__)
 
@@ -120,10 +120,12 @@ def _extract_verdict(summary: str) -> str | None:
 # Core review orchestration
 # ---------------------------------------------------------------------------
 
-async def _handle_pr_event(payload: dict, trace_id: str = "-") -> None:
+async def _handle_pr_event(payload: dict, trace_id: str = "-") -> str:
     """
     Full review pipeline. Called by the worker (or BackgroundTasks in local mode).
-    All exceptions are caught, logged, and written to the audit log.
+
+    Returns an outcome for queue ack/nack decisions: "posted", "skipped",
+    "stale", "duplicate", "permanent_error" or "error" (retryable).
     """
     set_trace_id(trace_id)
     start = _time.monotonic()
@@ -145,17 +147,45 @@ async def _handle_pr_event(payload: dict, trace_id: str = "-") -> None:
         pr_body: str = pr.get("body") or ""
     except KeyError as e:
         logger.error("Malformed webhook payload — missing key: %s", e)
-        return
+        return "permanent_error"
 
     logger.info(
         "Processing PR #%d in %s/%s (commit %s)",
         pr_number, owner, repo_name, commit_sha[:7],
     )
 
+    idempotency_key = f"{owner}/{repo_name}#{pr_number}@{commit_sha}"
+    lock_token: str | None = None
+    outcome = "error"
+
     async def _refresh_token() -> str:
         return await get_installation_token(installation_id, force_refresh=True)
 
     try:
+        # Latest-wins coalescing: if a newer push was enqueued for this PR,
+        # do not spend Groq/GitHub calls reviewing an obsolete head SHA.
+        try:
+            from app.queue import acquire_review_lock, is_stale_payload
+            if await is_stale_payload(payload):
+                logger.info("Skipping stale review for %s — newer head SHA queued", idempotency_key)
+                from app.metrics import stale_reviews_skipped_total
+                stale_reviews_skipped_total.inc()
+                verdict = "STALE"
+                outcome = "stale"
+                return outcome
+            lock_token = await acquire_review_lock(idempotency_key)
+            if lock_token is None:
+                logger.info("Skipping duplicate review for %s", idempotency_key)
+                verdict = "DUPLICATE"
+                outcome = "duplicate"
+                return outcome
+        except Exception:
+            # Redis is the queue in production; if it is briefly unavailable
+            # during local/in-process mode, preserve the old behaviour rather
+            # than dropping the review. The queue retry path still protects
+            # normal worker processing.
+            logger.warning("Review idempotency check unavailable; continuing", exc_info=True)
+
         token = await get_installation_token(installation_id)
         raw_files = await get_pr_files(
             owner, repo_name, pr_number, token, token_refresher=_refresh_token
@@ -165,7 +195,13 @@ async def _handle_pr_event(payload: dict, trace_id: str = "-") -> None:
         if not reviewable:
             logger.info("PR #%d has no reviewable files — skipping", pr_number)
             verdict = "SKIPPED"
-            return
+            outcome = "skipped"
+            try:
+                from app.queue import mark_review_done
+                await mark_review_done(idempotency_key)
+            except Exception:
+                logger.warning("Could not mark skipped review as done", exc_info=True)
+            return outcome
 
         logger.info(
             "Reviewing %d/%d files for PR #%d",
@@ -202,6 +238,33 @@ async def _handle_pr_event(payload: dict, trace_id: str = "-") -> None:
                 "Some files may not have been included in this review."
             )
 
+        # Final stale check: a newer commit may have arrived while the
+        # specialists were running. Prefer the queue's latest marker and
+        # GitHub's current head; if either says this SHA is obsolete, do not
+        # post a misleading review.
+        try:
+            from app.queue import is_stale_payload
+            stale = await is_stale_payload(payload)
+        except Exception:
+            stale = False
+        if not stale:
+            try:
+                details = await get_pr_details(
+                    owner, repo_name, pr_number, token, token_refresher=_refresh_token
+                )
+                current_sha = ((details.get("head") or {}).get("sha"))
+                if details.get("state") != "open" or (current_sha and current_sha != commit_sha):
+                    stale = True
+            except Exception:
+                logger.warning("Could not verify current PR head before posting", exc_info=True)
+        if stale:
+            logger.info("Not posting stale review for %s", idempotency_key)
+            from app.metrics import stale_reviews_skipped_total
+            stale_reviews_skipped_total.inc()
+            verdict = "STALE"
+            outcome = "stale"
+            return outcome
+
         await post_review(
             owner=owner,
             repo=repo_name,
@@ -222,6 +285,12 @@ async def _handle_pr_event(payload: dict, trace_id: str = "-") -> None:
         from app.metrics import reviews_total, review_latency_seconds
         reviews_total.labels(verdict=verdict or "UNKNOWN").inc()
         review_latency_seconds.observe(_time.monotonic() - start)
+        outcome = "posted"
+        try:
+            from app.queue import mark_review_done
+            await mark_review_done(idempotency_key)
+        except Exception:
+            logger.warning("Could not mark review as done", exc_info=True)
 
     except Exception as exc:
         error_msg = str(exc)
@@ -231,6 +300,7 @@ async def _handle_pr_event(payload: dict, trace_id: str = "-") -> None:
         )
         from app.metrics import reviews_total
         reviews_total.labels(verdict="ERROR").inc()
+        outcome = "error"
 
     finally:
         from app.db import log_review
@@ -245,6 +315,13 @@ async def _handle_pr_event(payload: dict, trace_id: str = "-") -> None:
             latency_ms=latency_ms,
             error=error_msg,
         )
+        if lock_token:
+            try:
+                from app.queue import release_review_lock
+                await release_review_lock(idempotency_key, lock_token)
+            except Exception:
+                logger.warning("Could not release review lock", exc_info=True)
+    return outcome
 
 
 # ---------------------------------------------------------------------------
@@ -328,6 +405,11 @@ async def webhook(
                 {"status": "duplicate", "delivery_id": delivery_id},
                 status_code=202,
             )
+    except QueueFullError:
+        raise HTTPException(
+            status_code=503,
+            detail="Reviewer is busy — too many pending reviews. Please retry later.",
+        )
     except Exception:
         if not get_settings().allow_inprocess_fallback:
             raise HTTPException(
@@ -453,12 +535,12 @@ async def metrics() -> Response:
 # ---------------------------------------------------------------------------
 
 async def _poll_queue_depth() -> None:
-    from app.metrics import queue_depth_gauge
-    from app.queue import queue_depth
+    from app.metrics import dlq_depth_gauge, queue_depth_gauge
+    from app.queue import dlq_depth, queue_depth
     while True:
         try:
-            depth = await queue_depth()
-            queue_depth_gauge.set(depth)
+            queue_depth_gauge.set(await queue_depth())
+            dlq_depth_gauge.set(await dlq_depth())
         except Exception:
             pass
         await asyncio.sleep(15)

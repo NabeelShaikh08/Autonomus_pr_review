@@ -23,6 +23,10 @@ __all__ = [
     "agent_latency_seconds",
     "agent_timeouts_total",
     "worker_inflight_jobs",
+    "jobs_retried_total",
+    "jobs_dlq_total",
+    "stale_reviews_skipped_total",
+    "dlq_depth_gauge",
     "generate_latest",
     "CONTENT_TYPE_LATEST",
 ]
@@ -90,4 +94,25 @@ agent_timeouts_total = Counter(
 worker_inflight_jobs = Gauge(
     "prreviewer_worker_inflight_jobs",
     "Reviews currently running in this worker process",
+)
+
+
+jobs_retried_total = Counter(
+    "prreviewer_jobs_retried_total",
+    "Review jobs scheduled for a retry",
+)
+
+jobs_dlq_total = Counter(
+    "prreviewer_jobs_dlq_total",
+    "Review jobs moved to the dead-letter queue",
+)
+
+stale_reviews_skipped_total = Counter(
+    "prreviewer_stale_reviews_skipped_total",
+    "Reviews skipped because a newer head SHA superseded them",
+)
+
+dlq_depth_gauge = Gauge(
+    "prreviewer_dlq_depth",
+    "Current number of jobs in the dead-letter queue",
 )
