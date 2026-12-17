@@ -27,6 +27,8 @@ __all__ = [
     "jobs_dlq_total",
     "stale_reviews_skipped_total",
     "dlq_depth_gauge",
+    "incremental_reviews_total",
+    "findings_fixed_total",
     "generate_latest",
     "CONTENT_TYPE_LATEST",
 ]
@@ -115,4 +117,14 @@ stale_reviews_skipped_total = Counter(
 dlq_depth_gauge = Gauge(
     "prreviewer_dlq_depth",
     "Current number of jobs in the dead-letter queue",
+)
+
+incremental_reviews_total = Counter(
+    "prreviewer_incremental_reviews_total",
+    "Reviews run incrementally against the last reviewed SHA",
+)
+
+findings_fixed_total = Counter(
+    "prreviewer_findings_fixed_total",
+    "Previous findings confirmed fixed on a later push",
 )

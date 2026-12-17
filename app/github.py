@@ -131,6 +131,35 @@ async def get_pr_files(
     return files
 
 
+async def get_compare_files(
+    owner: str,
+    repo: str,
+    base_sha: str,
+    head_sha: str,
+    token: str,
+    *,
+    token_refresher: TokenRefresher | None = None,
+) -> list[dict] | None:
+    """
+    Return files changed between two commits, or None when the comparison is
+    not a clean fast-forward (force-push/rebase/diverged history), in which
+    case the caller should fall back to a full PR review.
+    """
+    async with httpx.AsyncClient() as client:
+        url = f"{GITHUB_API}/repos/{owner}/{repo}/compare/{base_sha}...{head_sha}"
+        data = await _get(client, url, token, token_refresher=token_refresher)
+    if not isinstance(data, dict):
+        return None
+    if data.get("status") not in ("ahead", "identical"):
+        logger.info(
+            "Compare %s...%s status=%s; falling back to full review",
+            base_sha[:7], head_sha[:7], data.get("status"),
+        )
+        return None
+    files = data.get("files")
+    return files if isinstance(files, list) else None
+
+
 async def get_pr_details(
     owner: str,
     repo: str,

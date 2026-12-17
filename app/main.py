@@ -24,7 +24,7 @@ from app.agent import run_review
 from app.auth import get_installation_token
 from app.config import get_settings
 from app.filters import build_diff_text, filter_files
-from app.github import get_pr_details, get_pr_files, post_review
+from app.github import get_compare_files, get_pr_details, get_pr_files, post_review
 from app.logging_config import configure_logging, set_trace_id
 from app.queue import QueueFullError, enqueue_review
 
@@ -154,7 +154,13 @@ async def _handle_pr_event(payload: dict, trace_id: str = "-") -> str:
         pr_number, owner, repo_name, commit_sha[:7],
     )
 
-    idempotency_key = f"{owner}/{repo_name}#{pr_number}@{commit_sha}"
+    pr_key = f"{owner}/{repo_name}#{pr_number}"
+    idempotency_key = f"{pr_key}@{commit_sha}"
+    previous_state: dict | None = None
+    incremental = False
+    merged: dict | None = None
+    current_findings: list[dict] | None = None
+    timed_out = False
     lock_token: str | None = None
     outcome = "error"
 
@@ -187,56 +193,160 @@ async def _handle_pr_event(payload: dict, trace_id: str = "-") -> str:
             logger.warning("Review idempotency check unavailable; continuing", exc_info=True)
 
         token = await get_installation_token(installation_id)
-        raw_files = await get_pr_files(
-            owner, repo_name, pr_number, token, token_refresher=_refresh_token
-        )
+
+        # Incremental re-review: if we have reviewed this PR before, compare
+        # last-reviewed SHA -> current SHA and only re-review what changed.
+        # Any doubt (no state, force-push/diverged compare, Redis/GitHub
+        # error) falls back to the existing full-PR review.
+        raw_files: list[dict] | None = None
+        changed_paths: set[str] = set()
+        try:
+            from app.review_state import get_review_state
+
+            previous_state = await get_review_state(pr_key)
+            previous_sha = (previous_state or {}).get("last_sha")
+            if previous_sha and previous_sha != commit_sha:
+                compare_files = await get_compare_files(
+                    owner, repo_name, previous_sha, commit_sha, token,
+                    token_refresher=_refresh_token,
+                )
+                if compare_files is not None:
+                    raw_files = compare_files
+                    incremental = True
+                    from app.metrics import incremental_reviews_total
+
+                    incremental_reviews_total.inc()
+                    logger.info(
+                        "Incremental review for %s: %s -> %s (%d changed files)",
+                        pr_key, previous_sha[:7], commit_sha[:7], len(raw_files),
+                    )
+        except Exception:
+            logger.warning("Incremental state unavailable; full review", exc_info=True)
+            raw_files = None
+            incremental = False
+
+        if raw_files is None:
+            raw_files = await get_pr_files(
+                owner, repo_name, pr_number, token, token_refresher=_refresh_token
+            )
+        for changed in raw_files:
+            if isinstance(changed, dict):
+                if changed.get("filename"):
+                    changed_paths.add(str(changed["filename"]))
+                if changed.get("previous_filename"):
+                    changed_paths.add(str(changed["previous_filename"]))
+
         reviewable = filter_files(raw_files)
+        summary = ""
+        comments: list[dict] = []
 
         if not reviewable:
-            logger.info("PR #%d has no reviewable files — skipping", pr_number)
-            verdict = "SKIPPED"
-            outcome = "skipped"
+            if incremental and previous_state:
+                from app.review_state import build_incremental_summary, merge_findings, verdict_for
+
+                merged = merge_findings(
+                    previous_state.get("findings") or [], [], changed_paths
+                )
+                if not merged["fixed"]:
+                    # Nothing reviewable changed and nothing was fixed; do
+                    # not post a noisy duplicate summary. Still advance the
+                    # last-reviewed SHA.
+                    logger.info("Incremental push for %s changed nothing reviewable", pr_key)
+                    verdict = verdict_for(merged["remaining"])
+                    outcome = "skipped"
+                    try:
+                        from app.queue import mark_review_done
+                        from app.review_state import save_review_state
+
+                        await mark_review_done(idempotency_key)
+                        await save_review_state(pr_key, commit_sha, merged["remaining"])
+                    except Exception:
+                        logger.warning("Could not save review state", exc_info=True)
+                    return outcome
+                summary = build_incremental_summary(
+                    previous_sha=previous_state["last_sha"],
+                    current_sha=commit_sha,
+                    fixed=merged["fixed"],
+                    remaining=merged["remaining"],
+                    new=[],
+                )
+                verdict = verdict_for(merged["remaining"])
+                comments = []
+                current_findings = merged["remaining"]
+                comment_count = 0
+            else:
+                logger.info("PR #%d has no reviewable files — skipping", pr_number)
+                verdict = "SKIPPED"
+                outcome = "skipped"
+                try:
+                    from app.queue import mark_review_done
+                    from app.review_state import save_review_state
+
+                    await mark_review_done(idempotency_key)
+                    await save_review_state(pr_key, commit_sha, [])
+                except Exception:
+                    logger.warning("Could not mark skipped review as done", exc_info=True)
+                return outcome
+        else:
+            logger.info(
+                "Reviewing %d/%d files for PR #%d%s",
+                len(reviewable), len(raw_files), pr_number,
+                " (incremental)" if incremental else "",
+            )
+            diff_text, diff_truncated = build_diff_text(reviewable)
             try:
-                from app.queue import mark_review_done
-                await mark_review_done(idempotency_key)
-            except Exception:
-                logger.warning("Could not mark skipped review as done", exc_info=True)
-            return outcome
+                summary, comments = await asyncio.wait_for(
+                    run_review(pr_title, pr_body, diff_text),
+                    timeout=_REVIEW_TIMEOUT_SECONDS,
+                )
+            except TimeoutError:
+                timed_out = True
+                logger.error(
+                    "Review timed out after %ds for %s/%s #%d",
+                    _REVIEW_TIMEOUT_SECONDS, owner, repo_name, pr_number,
+                )
+                summary = (
+                    "## PR Review ⏱️ TIMED OUT\n\n"
+                    "The review could not be completed within the time limit. "
+                    "This usually means the diff is very large or the AI service is under heavy load. "
+                    "Please re-open or push a new commit to trigger a fresh review.\n\n"
+                    "---\n*Reviewed by [PR Reviewer](https://github.com/NabeelShaikh08/prreview)*"
+                )
+                comments = []
+                verdict = "ERROR"
 
-        logger.info(
-            "Reviewing %d/%d files for PR #%d",
-            len(reviewable), len(raw_files), pr_number,
-        )
+            if incremental and previous_state and not timed_out:
+                from app.review_state import build_incremental_summary, merge_findings, verdict_for
 
-        diff_text, diff_truncated = build_diff_text(reviewable)
-        try:
-            summary, comments = await asyncio.wait_for(
-                run_review(pr_title, pr_body, diff_text),
-                timeout=_REVIEW_TIMEOUT_SECONDS,
-            )
-        except TimeoutError:
-            logger.error(
-                "Review timed out after %ds for %s/%s #%d",
-                _REVIEW_TIMEOUT_SECONDS, owner, repo_name, pr_number,
-            )
-            summary = (
-                "## PR Review ⏱️ TIMED OUT\n\n"
-                "The review could not be completed within the time limit. "
-                "This usually means the diff is very large or the AI service is under heavy load. "
-                "Please re-open or push a new commit to trigger a fresh review.\n\n"
-                "---\n*Reviewed by [PR Reviewer](https://github.com/NabeelShaikh08/prreview)*"
-            )
-            comments = []
-            verdict = "ERROR"
-        if verdict != "ERROR":
-            verdict = _extract_verdict(summary)
-        comment_count = len(comments)
+                merged = merge_findings(
+                    previous_state.get("findings") or [], comments, changed_paths
+                )
+                summary = build_incremental_summary(
+                    previous_sha=previous_state["last_sha"],
+                    current_sha=commit_sha,
+                    fixed=merged["fixed"],
+                    remaining=merged["remaining"],
+                    new=merged["new"],
+                )
+                verdict = verdict_for(merged["remaining"] + merged["new"])
+                # Only genuinely new findings get inline comments; remaining
+                # findings are listed in the summary to avoid duplicates.
+                comments = merged["new"]
+                current_findings = merged["remaining"] + merged["new"]
+                if merged["fixed"]:
+                    from app.metrics import findings_fixed_total
 
-        if diff_truncated:
-            summary += (
-                "\n\n> ⚠️ **Note:** This PR's diff was too large to review in full. "
-                "Some files may not have been included in this review."
-            )
+                    findings_fixed_total.inc(len(merged["fixed"]))
+            elif not timed_out:
+                verdict = _extract_verdict(summary)
+                current_findings = comments
+
+            comment_count = len(comments)
+            if diff_truncated and not incremental:
+                summary += (
+                    "\n\n> ⚠️ **Note:** This PR's diff was too large to review in full. "
+                    "Some files may not have been included in this review."
+                )
 
         # Final stale check: a newer commit may have arrived while the
         # specialists were running. Prefer the queue's latest marker and
@@ -288,9 +398,14 @@ async def _handle_pr_event(payload: dict, trace_id: str = "-") -> str:
         outcome = "posted"
         try:
             from app.queue import mark_review_done
+
             await mark_review_done(idempotency_key)
+            if current_findings is not None and not timed_out:
+                from app.review_state import save_review_state
+
+                await save_review_state(pr_key, commit_sha, current_findings)
         except Exception:
-            logger.warning("Could not mark review as done", exc_info=True)
+            logger.warning("Could not mark review as done / save state", exc_info=True)
 
     except Exception as exc:
         error_msg = str(exc)

@@ -211,7 +211,7 @@ pip install -r requirements.txt
 pytest tests/ -v
 ```
 
-74 tests covering: webhook routing, signature verification, token caching, file filtering, GitHub API retries, multi-agent review pipeline, deduplication, file-type routing, language detection, worker concurrency, and graceful shutdown.
+81 tests covering: webhook routing, signature verification, token caching, file filtering, GitHub API retries, multi-agent review pipeline, deduplication, file-type routing, language detection, worker concurrency, and graceful shutdown.
 
 ---
 
@@ -244,6 +244,15 @@ Prometheus-compatible metrics including:
 - `prreviewer_jobs_retried_total` / `prreviewer_jobs_dlq_total` — retry and DLQ moves
 - `prreviewer_dlq_depth` — jobs waiting for manual inspection in the DLQ
 - `prreviewer_stale_reviews_skipped_total` — obsolete head SHAs skipped
+
+**Incremental re-review:** the first review of a PR is a full review. On
+later pushes, PR Guard compares the last reviewed head SHA with the new head
+SHA and only re-reviews files changed since then. Previous findings are
+fingerprinted: fixed issues are reported as fixed, unchanged issues are
+carried forward in the summary without duplicate inline comments, and only
+genuinely new findings are posted inline (for example, "2 fixed · 3 remaining
+· 0 new"). Force-push/rebase, diverged history, missing state or compare
+errors fall back to a full review. Review state is kept in Redis for 30 days.
 
 **Reliable queue processing:** enqueue is atomic (delivery dedup + capacity
 check + latest-SHA marker + push in one Redis script). Workers claim jobs into
